@@ -1,0 +1,39 @@
+{
+  "name": "ewastechain-prototype",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "faucet:server": "node server/faucet.mjs",
+    "start": "node server/faucet.mjs --serve-dist",
+    "test:contract": "node --test scripts/test-contract.mjs",
+    "test:demo": "node --test scripts/test-demo.mjs",
+    "test:e2e": "playwright test",
+    "burners": "node scripts/bootstrap-burners.mjs",
+    "fund:burners": "node scripts/fund-burners.mjs",
+    "deploy:testnet": "node scripts/deploy-testnet.mjs",
+    "smoke:testnet": "node scripts/smoke-testnet.mjs",
+    "pinata:upload": "node scripts/pinata-upload.mjs",
+    "mint:contributors": "node scripts/mint-contributors.mjs"
+  },
+  "dependencies": {
+    "@privy-io/react-auth": "^3.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "viem": "^2.40.0"
+  },
+  "devDependencies": {
+    "@openzeppelin/contracts": "~5.4.0",
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "ganache": "^7.9.2",
+    "jsdom": "^26.1.0",
+    "solc": "~0.8.30",
+    "typescript": "~5.9.3",
+    "vite": "^7.2.0"
+  }
+}

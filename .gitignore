@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env*
+!.env.example
+.burners/
+build.log
+playwright-report/
+test-results/
+nfts/
