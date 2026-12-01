@@ -2,6 +2,17 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  createPublicClient,
+  createWalletClient,
+  getAddress,
+  http,
+  isAddress,
+  parseAbi,
+  parseEther,
+} from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+import { baseSepolia } from 'viem/chains';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -18,7 +29,15 @@ const MIME_TYPES = {
 
 export function loadDotEnv(cwd = process.cwd()) {
   const env = { ...process.env };
-  const allowedKeys = new Set(['FAUCET_CORS_ORIGIN']);
+  const allowedKeys = new Set([
+    'FAUCET_CORS_ORIGIN',
+    'BASE_SEPOLIA_RPC_URL',
+    'FAUCET_PRIVATE_KEY',
+    'COLLECTOR_PRIVATE_KEY',
+    'RECYCLER_PRIVATE_KEY',
+    'REVIEWER_PRIVATE_KEY',
+    'RESOLVER_PRIVATE_KEY',
+  ]);
   const envPath = resolve(cwd, '.env');
   if (!existsSync(envPath)) return env;
   try {
@@ -67,11 +86,63 @@ function passThrough(req, next, fullPath) {
   return true;
 }
 
-export function resolveFaucetKey() {
+const OPERATOR_ROLES = ['collector', 'recycler', 'reviewer', 'resolver'];
+const OPERATOR_FUNCTIONS = new Set(['collect', 'submit', 'review', 'rejectEvidence', 'resolve', 'invalidate']);
+const OPERATOR_ABI = parseAbi([
+  'function collect(uint256)',
+  'function submit(uint256, uint32, bytes32)',
+  'function review(uint256, uint32)',
+  'function rejectEvidence(uint256, uint32, bytes32)',
+  'function resolve(uint256, uint32, bool)',
+  'function invalidate(uint256, uint32, bytes32)',
+]);
+
+function readJsonBody(req) {
+  return new Promise((resolveBody, rejectBody) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk.toString('utf8');
+      if (raw.length > 16_384) rejectBody(new Error('Body too large'));
+    });
+    req.on('end', () => {
+      try {
+        resolveBody(raw ? JSON.parse(raw) : {});
+      } catch {
+        rejectBody(new Error('Invalid JSON'));
+      }
+    });
+    req.on('error', rejectBody);
+  });
+}
+
+export function resolveFaucetKey(env = process.env, cwd = process.cwd()) {
+  const fromEnv = env.FAUCET_PRIVATE_KEY?.trim();
+  if (fromEnv && /^0x[0-9a-fA-F]{64}$/.test(fromEnv)) return fromEnv;
+  const burnersPath = resolve(cwd, '.burners/wallets.json');
+  if (!existsSync(burnersPath)) return undefined;
+  try {
+    const burners = JSON.parse(readFileSync(burnersPath, 'utf8'));
+    const key = burners.deployer?.privateKey?.trim();
+    if (key && /^0x[0-9a-fA-F]{64}$/.test(key)) return key;
+  } catch {
+    return undefined;
+  }
   return undefined;
 }
 
-export function resolveRoleKey() {
+export function resolveRoleKey(role, env = process.env, cwd = process.cwd()) {
+  if (!OPERATOR_ROLES.includes(role)) return undefined;
+  const envKey = env[`${role.toUpperCase()}_PRIVATE_KEY`]?.trim();
+  if (envKey && /^0x[0-9a-fA-F]{64}$/.test(envKey)) return envKey;
+  const burnersPath = resolve(cwd, '.burners/wallets.json');
+  if (!existsSync(burnersPath)) return undefined;
+  try {
+    const burners = JSON.parse(readFileSync(burnersPath, 'utf8'));
+    const key = burners[role]?.privateKey?.trim();
+    if (key && /^0x[0-9a-fA-F]{64}$/.test(key)) return key;
+  } catch {
+    return undefined;
+  }
   return undefined;
 }
 
@@ -100,13 +171,116 @@ export function createFaucetMiddleware(env = process.env) {
   };
 }
 
-export function createOperatorMiddleware(env = process.env) {
+export function createOperatorMiddleware(env = process.env, cwd = process.cwd()) {
   const corsOrigin = env.FAUCET_CORS_ORIGIN?.trim() || '*';
+  let txQueue = Promise.resolve();
+  const enqueue = (fn) => {
+    const run = txQueue.then(fn, fn);
+    txQueue = run.catch(() => {});
+    return run;
+  };
+
   return async function operatorMiddleware(req, res, next) {
     if (passThrough(req, next, '/api/role-action')) return;
-    sendJson(res, 403, {
-      error: 'Server-side operator signing is disabled. Use a role-owned wallet to sign on-chain actions.',
-    }, corsOrigin);
+    if (req.method === 'OPTIONS') {
+      setCorsHeaders(res, corsOrigin, 'POST, OPTIONS');
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Use POST /api/role-action.' }, corsOrigin, 'POST, OPTIONS');
+      return;
+    }
+
+    let payload;
+    try {
+      payload = await readJsonBody(req);
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : 'Invalid JSON.' }, corsOrigin, 'POST, OPTIONS');
+      return;
+    }
+
+    const { role, contract, functionName, args } = payload;
+    if (typeof role !== 'string' || !OPERATOR_ROLES.includes(role)) {
+      sendJson(res, 400, { error: 'Invalid operator role.' }, corsOrigin, 'POST, OPTIONS');
+      return;
+    }
+    if (typeof contract !== 'string' || !isAddress(contract)) {
+      sendJson(res, 400, { error: 'Invalid contract address.' }, corsOrigin, 'POST, OPTIONS');
+      return;
+    }
+    if (typeof functionName !== 'string' || !OPERATOR_FUNCTIONS.has(functionName)) {
+      sendJson(res, 400, { error: 'Unsupported operator action.' }, corsOrigin, 'POST, OPTIONS');
+      return;
+    }
+    if (!Array.isArray(args) || args.length === 0) {
+      sendJson(res, 400, { error: 'Missing action arguments.' }, corsOrigin, 'POST, OPTIONS');
+      return;
+    }
+
+    const roleKey = resolveRoleKey(role, env, cwd);
+    if (!roleKey) {
+      sendJson(res, 503, { error: `Operator wallet for ${role} is not configured on the server.` }, corsOrigin, 'POST, OPTIONS');
+      return;
+    }
+
+    try {
+      const parsedArgs = args.map((item, idx) => (idx === 0 ? BigInt(String(item)) : item));
+      const rpcUrl = env.BASE_SEPOLIA_RPC_URL?.trim() || 'https://sepolia.base.org';
+      const transport = http(rpcUrl);
+
+      const result = await enqueue(async () => {
+        const account = privateKeyToAccount(roleKey);
+        const publicClient = createPublicClient({ chain: baseSepolia, transport });
+        const walletClient = createWalletClient({ account, chain: baseSepolia, transport });
+
+        const minGas = parseEther('0.000005');
+        const topUpAmount = parseEther('0.000015');
+        const gasBuffer = parseEther('0.00001');
+        const roleBalance = await publicClient.getBalance({ address: account.address });
+
+        if (roleBalance < minGas) {
+          const faucetKey = resolveFaucetKey(env, cwd);
+          if (faucetKey) {
+            const faucetAccount = privateKeyToAccount(faucetKey);
+            const faucetBalance = await publicClient.getBalance({ address: faucetAccount.address });
+            if (faucetBalance >= topUpAmount + gasBuffer) {
+              const faucetClient = createWalletClient({ account: faucetAccount, chain: baseSepolia, transport });
+              const topUpHash = await faucetClient.sendTransaction({
+                account: faucetAccount,
+                chain: baseSepolia,
+                to: account.address,
+                value: topUpAmount,
+                kzg: undefined,
+              });
+              await publicClient.waitForTransactionReceipt({ hash: topUpHash, timeout: 60_000 });
+            }
+          }
+        }
+
+        const hash = await walletClient.writeContract({
+          account,
+          chain: baseSepolia,
+          address: getAddress(contract),
+          abi: OPERATOR_ABI,
+          functionName,
+          args: parsedArgs,
+        });
+        const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 60_000 });
+        return { hash, status: receipt.status };
+      });
+
+      sendJson(res, 200, result, corsOrigin, 'POST, OPTIONS');
+    } catch (err) {
+      sendJson(
+        res,
+        500,
+        { error: err instanceof Error ? err.message : 'Operator transaction failed.' },
+        corsOrigin,
+        'POST, OPTIONS',
+      );
+    }
   };
 }
 
@@ -208,7 +382,7 @@ export function startFaucetServer({
 } = {}) {
   const env = loadDotEnv(cwd);
   const faucetHandler = createFaucetMiddleware(env);
-  const operatorHandler = createOperatorMiddleware(env);
+  const operatorHandler = createOperatorMiddleware(env, cwd);
   const votesHandler = createVotesMiddleware(env, cwd);
   const videosHandler = createVideosMiddleware(env);
   const distDir = resolve(cwd, 'dist');
